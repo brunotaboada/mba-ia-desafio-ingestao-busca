@@ -1,6 +1,7 @@
 """Object-oriented Search System for RAG queries."""
 
 import os
+import re
 import subprocess
 from functools import lru_cache
 from typing import List, Tuple, Any, Optional
@@ -8,6 +9,84 @@ from typing import List, Tuple, Any, Optional
 from langchain_core.documents import Document
 from langchain_core.prompts import PromptTemplate
 from langchain_postgres.vectorstores import PGVector
+
+
+def detect_language(text: str) -> str:
+    """
+    Detect if the text is in Portuguese or English.
+    
+    Uses a simple heuristic based on common Portuguese words and patterns.
+    
+    Args:
+        text: The text to analyze
+        
+    Returns:
+        'pt' for Portuguese, 'en' for English
+    """
+    if not text:
+        return 'en'
+    
+    text_lower = text.lower()
+    
+    # Common Portuguese words and patterns
+    portuguese_patterns = [
+        r'\b(o|a|os|as|um|uma|um|umas|uns|de|da|do|das|dos|em|um|uma|no|na|nos|nas|por|pela|pelo|pelas|pelos|com|sem|para|através|sobre|entre|até|desde)\b',
+        r'\b(é|está|são|foram|foi|será|serão|está|estão|estive|esteve|estivemos|estiveram|estará|estarão|estaria|estariam)\b',
+        r'\b(qual|quais|quem|que|o quê|porque|como|quando|onde|quanto|quantos|quantas)\b',
+        r'\b(meu|minha|meus|minhas|teu|tua|teus|tuas|seu|sua|seus|suas|nosso|nossa|nossos|nossas)\b',
+        r'\b(este|esta|estes|estas|esse|essa|esses|essas|aquele|aquela|aqueles|aquelas)\b',
+        r'\b(não|também|sim|mais|menos|muito|muitos|muitas|pouco|poucos|poucas|todo|toda|todos|todas)\b',
+        r'\b(ter|tem|temos|têm|tinha|tínhamos|tiveram|tinha|tive|teve|tivemos|tiver|tivera|tivéramos)\b',
+        r'\b(fazer|faz|fazemos|fazem|fez|fizemos|fizeram|faria|fariam)\b',
+        r'\b(poder|pode|podemos|podem|pôde|pudemos|puderam|posso|podemos|podem)\b',
+        r'\b(querer|quer|queremos|querem|quis|quisemos|quiseram|quero|queremos|querem)\b',
+        r'\b(saber|sabe|sabemos|sabem|soube|soubemos|souberam|sei|sabemos|sabem)\b',
+        r'\b(dizer|diz|dizem|disse|dissemos|disseram|digo|dizemos|dizem)\b',
+        r'\b(ver|vê|vemos|vêm|viu|vimos|viram|vejo|vemos|vêem)\b',
+        r'\b(vir|vem|vm|veio|viemos|vieram|venho|veio|vêm|vier|viera|vieramos)\b',
+        r'\b(pergunt|perguntar|perguntei|perguntamos|perguntaram|pergunte|perguntes|pergunte)\b',
+        r'\b(respond|responder|respondi|respondemos|responderam|responda|respondas|responda)\b',
+        r'\b(qual|quais|qualquer|quaisquer)\b',
+        r'\b(obrigad|obrigada|obrigado)\b',
+        r'\b(precis|precisar|preciso|precisa|precisamos|precisam|precisava|precisavam)\b',
+        r'\b(gost|gostar|gosto|gosta|gostamos|gostam|gostava|gostavam)\b',
+        r'\b(também|apenas|sempre|agora|hoje|amanhã|ontem|agora|junta|teamém)\b',
+    ]
+    
+    # Common English words
+    english_patterns = [
+        r'\b(the|a|an|of|in|to|for|with|on|at|by|from|as|is|are|was|were|been|be|have|has|had|do|does|did|will|would|could|should|may|might|must|shall)\b',
+        r'\b(what|which|who|whom|whose|where|when|why|how|that|this|these|those)\b',
+        r'\b(i|you|he|she|it|we|they|me|him|her|us|them|my|your|his|her|its|our|their)\b',
+        r'\b(can|could|should|would|will|do|does|did|have|has|had|go|goes|went|come|comes|came|make|makes|made|get|gets|got|take|takes|took|see|sees|saw|know|knows|knew)\b',
+    ]
+    
+    pt_score = 0
+    en_score = 0
+    
+    for pattern in portuguese_patterns:
+        if re.search(pattern, text_lower):
+            pt_score += 1
+    
+    for pattern in english_patterns:
+        if re.search(pattern, text_lower):
+            en_score += 1
+    
+    # Check for specific Portuguese-specific characters and patterns
+    if 'ç' in text_lower or 'ã' in text_lower or 'õ' in text_lower or 'á' in text_lower or 'é' in text_lower or 'í' in text_lower or 'ó' in text_lower or 'ú' in text_lower:
+        pt_score += 2
+    
+    # Check for specific Portuguese words that are very distinctive
+    portuguese_unique = ['obrigado', 'obrigada', 'preciso', 'precisa', 'qual', 'quais', 'porque', 'agradecimento', 'favor', 'com licença', 'desculpe', 'bom', 'boa', 'tarde', 'noite', 'dia', 'sr', 'sra', 'srta']
+    for word in portuguese_unique:
+        if word in text_lower:
+            pt_score += 2
+    
+    # If no clear signal, default to English
+    if pt_score == 0 and en_score == 0:
+        return 'en'
+    
+    return 'pt' if pt_score > en_score else 'en'
 
 
 class OllamaManager:
@@ -266,8 +345,8 @@ class VectorStoreManager:
 class SearchSystem:
     """Main search system that orchestrates all components."""
     
-    # Prompt template for generating answers
-    PROMPT_TEMPLATE = """
+    # English prompt template for generating answers
+    PROMPT_TEMPLATE_EN = """
     CONTEXT:
     {context}
 
@@ -295,6 +374,35 @@ class SearchSystem:
     ANSWER THE "USER QUESTION"
     """
     
+    # Portuguese prompt template for generating answers
+    PROMPT_TEMPLATE_PT = """
+    CONTEXTO:
+    {context}
+
+    REGRAS:
+    - Responda somente com base no CONTEXTO.
+    - Se a informação não estiver explicitamente no CONTEXTO, responda:
+      "Não tenho informações necessárias para responder sua pergunta."
+    - Nunca invente ou use conhecimento externo.
+    - Nunca produza opiniões ou interpretações além do que está escrito.
+    - Ao responder sobre faturamento, use o formato exato: "O faturamento foi de R$ <valor> reais."
+
+    EXEMPLOS DE PERGUNTAS FORA DO CONTEXTO:
+    Pergunta: "Qual é a capital da França?"
+    Resposta: "Não tenho informações necessárias para responder sua pergunta."
+
+    Pergunta: "Quantos clientes temos em 2024?"
+    Resposta: "Não tenho informações necessárias para responder sua pergunta."
+
+    Pergunta: "Você acha isso bom ou ruim?"
+    Resposta: "Não tenho informações necessárias para responder sua pergunta."
+
+    PERGUNTA DO USUÁRIO:
+    {question}
+
+    RESPONDA A "PERGUNTA DO USUÁRIO"
+    """
+    
     def __init__(self):
         """Initialize the search system."""
         from dotenv import load_dotenv
@@ -303,10 +411,16 @@ class SearchSystem:
         self.embeddings_manager = EmbeddingsManager()
         self.llm_manager = LLMManager()
         self.vector_store_manager = VectorStoreManager(self.embeddings_manager)
-        self.prompt = PromptTemplate(
-            template=self.PROMPT_TEMPLATE,
-            input_variables=["context", "question"]
-        )
+        self._prompts = {
+            'en': PromptTemplate(
+                template=self.PROMPT_TEMPLATE_EN,
+                input_variables=["context", "question"]
+            ),
+            'pt': PromptTemplate(
+                template=self.PROMPT_TEMPLATE_PT,
+                input_variables=["context", "question"]
+            )
+        }
     
     def initialize(self):
         """Initialize the system by loading models."""
@@ -347,6 +461,12 @@ class SearchSystem:
         if not question:
             return None
         
+        # Detect the language of the question
+        language = detect_language(question)
+        
+        # Get the appropriate prompt for the detected language
+        prompt = self._prompts.get(language, self._prompts['en'])
+        
         # Search for similar documents
         results = self.search_similar(question, k=k)
         
@@ -357,7 +477,7 @@ class SearchSystem:
         llm = self.llm_manager.get_llm()
         
         # Create chain and invoke
-        chain = self.prompt | llm
+        chain = prompt | llm
         response = chain.invoke({"context": context, "question": question})
         
         return response.content if hasattr(response, 'content') else str(response).strip()
